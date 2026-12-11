@@ -11,7 +11,7 @@
 const fs = require('fs');
 const path = require('path');
 const { parse: parseSex, findChildValue, collectProperties, extractFpTexts } = require('./kicad');
-const { Project, uuid } = require('./eprj3');
+const { Project, uuid, readRecords, writeRecords } = require('./eprj3');
 const { convertSchematic, readSheetNodes, readLegacySymbolInstances } = require('./schematic-convert');
 const { convertPcb } = require('./pcb-convert');
 const { getWarnCount, warn } = require('./convert-util');
@@ -387,6 +387,82 @@ async function convertUnit(project, unit, ctx) {
   }
 }
 
+// Build { designator -> {uuid, name} } from a converted PCB document (COMPONENT
+// records carry the footprint/device uuid in attrs.DeviceName).
+function fpUuidByDesignator(pcbFile) {
+  const out = new Map();
+  let recs;
+  try { recs = readRecords(pcbFile); } catch (e) { return out; }
+  // The footprint DOC uuid lives in each component's ATTR (key "Footprint");
+  // the display name lives in attrs.DeviceName.name.
+  const attrByParent = new Map();
+  for (const r of recs) {
+    if (r.type === 'ATTR' && r.body && r.body.parentId) {
+      let m = attrByParent.get(r.body.parentId);
+      if (!m) { m = {}; attrByParent.set(r.body.parentId, m); }
+      if (r.body.key != null) m[r.body.key] = r.body.value;
+    }
+  }
+  for (const r of recs) {
+    if (r.type !== 'COMPONENT' || !r.body) continue;
+    const a = r.body.attrs || {};
+    const desig = a['Unique ID'] || a['Designator'] || '';
+    if (!desig) continue;
+    let dev = {};
+    try { dev = JSON.parse(a.DeviceName) || {}; } catch (e) { dev = {}; }
+    const fpAttr = (attrByParent.get(r.id) || {})['Footprint'] || '';
+    const uuid = fpAttr || dev.uuid || '';
+    if (uuid) out.set(desig, { uuid, name: dev.name || '' });
+  }
+  return out;
+}
+
+// Copy PCB footprint uuids into the schematic components' FootprintName attr (by
+// designator). Without this the schematic components have an empty footprint
+// reference, the client cannot build the schematic netlist (it comes out empty),
+// and "import changes" would treat every PCB component as removed.
+function backfillSchematicFootprints(schFile, fpMap) {
+  if (!fpMap.size) return 0;
+  let recs;
+  try { recs = readRecords(schFile); } catch (e) { return 0; }
+  const attrByParent = new Map();
+  for (const r of recs) {
+    if (r.type === 'ATTR' && r.body && r.body.parentId) {
+      let m = attrByParent.get(r.body.parentId);
+      if (!m) { m = {}; attrByParent.set(r.body.parentId, m); }
+      if (r.body.key != null) m[r.body.key] = r.body.value;
+    }
+  }
+  let n = 0;
+  const seen = new Set();
+  for (const r of recs) {
+    if (r.type !== 'COMPONENT' || !r.body || !r.body.attrs) continue;
+    const desig = (attrByParent.get(r.id) || {})['Designator'];
+    if (!desig) continue;
+    const fp = fpMap.get(desig);
+    if (!fp) continue;
+    let cur = {};
+    try { cur = JSON.parse(r.body.attrs.FootprintName) || {}; } catch (e) { cur = {}; }
+    cur.uuid = fp.uuid;
+    if (!cur.name && fp.name) cur.name = fp.name;
+    if (cur.source == null) cur.source = '';
+    r.body.attrs.FootprintName = JSON.stringify(cur);
+    seen.add(r.id);
+    n++;
+  }
+  // Also fill the component's "Footprint" ATTR (the footprint DOC uuid) so the
+  // client resolves the schematic netlist against the paired PCB footprint.
+  for (const r of recs) {
+    if (r.type === 'ATTR' && r.body && r.body.key === 'Footprint' && seen.has(r.body.parentId)) {
+      const desig = (attrByParent.get(r.body.parentId) || {})['Designator'];
+      const fp = fpMap.get(desig);
+      if (fp && fp.uuid) r.body.value = fp.uuid;
+    }
+  }
+  if (n) writeRecords(schFile, recs);
+  return n;
+}
+
 async function convertProject(srcArg, dstArg, opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const src = path.resolve(srcArg);
@@ -434,6 +510,27 @@ async function convertProject(srcArg, dstArg, opts = {}) {
       projectName, pourFineness, log, boardUuid, pcbCounter, schematics, pcbResults, failures, usedNames
     });
   }
+
+  // Post-pass: per board, copy each PCB component's footprint uuid into the
+  // matching schematic components (by designator). This makes the schematic
+  // netlist resolvable and identical to the PCB netlist, so the client links the
+  // two and "import changes" no longer wipes the PCB components.
+  const profile = project.profile.profile;
+  for (const pcb of Object.values(profile.pcbs)) {
+    const fpMap = fpUuidByDesignator(project.pcbFile(pcb));
+    if (!fpMap.size) continue;
+    for (const sch of Object.values(profile.schematics)) {
+      if (sch.board !== pcb.board) continue;
+      for (const sheet of Object.values(profile.sheets)) {
+        if (sheet.schematic_uuid !== sch.uuid) continue;
+        let f;
+        try { f = project.sheetFile(sheet); } catch (e) { continue; }
+        const n = backfillSchematicFootprints(f, fpMap);
+        if (n) log(`  link: ${sch.name}/${sheet.title} <- ${pcb.title} footprints (${n})`);
+      }
+    }
+  }
+  project.save();
 
   return {
     src, dst, projectName,
