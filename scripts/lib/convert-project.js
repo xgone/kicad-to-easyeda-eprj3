@@ -387,80 +387,400 @@ async function convertUnit(project, unit, ctx) {
   }
 }
 
-// Build { designator -> {uuid, name} } from a converted PCB document (COMPONENT
-// records carry the footprint/device uuid in attrs.DeviceName).
-function fpUuidByDesignator(pcbFile) {
-  const out = new Map();
-  let recs;
-  try { recs = readRecords(pcbFile); } catch (e) { return out; }
-  // The footprint DOC uuid lives in each component's ATTR (key "Footprint");
-  // the display name lives in attrs.DeviceName.name.
-  const attrByParent = new Map();
+function parseJsonObj(val) {
+  if (typeof val !== 'string' || !val) return null;
+  try {
+    const o = JSON.parse(val);
+    return o && typeof o === 'object' ? o : null;
+  } catch (e) { return null; }
+}
+
+function splitDocSegments(recs) {
+  const docs = [];
+  let cur = null;
   for (const r of recs) {
-    if (r.type === 'ATTR' && r.body && r.body.parentId) {
-      let m = attrByParent.get(r.body.parentId);
-      if (!m) { m = {}; attrByParent.set(r.body.parentId, m); }
-      if (r.body.key != null) m[r.body.key] = r.body.value;
+    if (r.type === 'DOCHEAD') {
+      cur = { head: r, records: [r] };
+      docs.push(cur);
+    } else if (cur) {
+      cur.records.push(r);
     }
   }
-  for (const r of recs) {
-    if (r.type !== 'COMPONENT' || !r.body) continue;
-    const a = r.body.attrs || {};
-    const desig = a['Unique ID'] || a['Designator'] || '';
-    if (!desig) continue;
-    let dev = {};
-    try { dev = JSON.parse(a.DeviceName) || {}; } catch (e) { dev = {}; }
-    const fpAttr = (attrByParent.get(r.id) || {})['Footprint'] || '';
-    const uuid = fpAttr || dev.uuid || '';
-    if (uuid) out.set(desig, { uuid, name: dev.name || '' });
+  return docs;
+}
+
+function docMeta(doc) {
+  return doc && doc.records.find(r => r.type === 'META') || null;
+}
+
+function indexAttrsByParent(doc) {
+  const out = new Map();
+  for (const r of doc.records) {
+    if (r.type === 'ATTR' && r.body && r.body.parentId && r.body.key != null) {
+      let m = out.get(r.body.parentId);
+      if (!m) { m = {}; out.set(r.body.parentId, m); }
+      m[r.body.key] = r;
+    }
   }
   return out;
 }
 
-// Copy PCB footprint uuids into the schematic components' FootprintName attr (by
-// designator). Without this the schematic components have an empty footprint
-// reference, the client cannot build the schematic netlist (it comes out empty),
-// and "import changes" would treat every PCB component as removed.
-function backfillSchematicFootprints(schFile, fpMap) {
-  if (!fpMap.size) return 0;
-  let recs;
-  try { recs = readRecords(schFile); } catch (e) { return 0; }
-  const attrByParent = new Map();
-  for (const r of recs) {
-    if (r.type === 'ATTR' && r.body && r.body.parentId) {
-      let m = attrByParent.get(r.body.parentId);
-      if (!m) { m = {}; attrByParent.set(r.body.parentId, m); }
-      if (r.body.key != null) m[r.body.key] = r.body.value;
+function cloneDoc(doc) {
+  const records = JSON.parse(JSON.stringify(doc.records));
+  return { head: records[0], records };
+}
+
+function designatorPrefix(desig) {
+  const m = /^([A-Za-z_]+)/.exec(String(desig || ''));
+  return (m ? m[1] : 'U') + '?';
+}
+
+// Special symbol docTypes that never pair with a PCB footprint:
+// 17=block symbol (CBB), 18=netflag/power, 19=netport, 20=frame, 21=non-elec.
+const NON_PAIRABLE_SYMBOL_DOCTYPES = new Set([17, 18, 19, 20, 21]);
+
+// Build the unified DEVICE document (DOCHEAD + META) linking a schematic SYMBOL
+// and a PCB FOOTPRINT. Both .esch2 and .epcb2 embed an identical copy so the
+// client resolves the exact same Device uuid + Symbol/Footprint bindings on
+// both sides (preventing "U1 替换为 -" on Import Changes).
+function buildUnifiedDeviceDoc(devUuid, info) {
+  const now = info.now || Date.now();
+  const devAttrs = {
+    'Convert to PCB': 'yes',
+    'Add into BOM': 'yes',
+    Designator: designatorPrefix(info.designator),
+    Symbol: info.symUuid,
+    Footprint: info.fpUuid,
+    Description: '',
+    SymbolName: JSON.stringify({ name: info.symName, uuid: info.symUuid, source: '' }),
+    FootprintName: JSON.stringify({ name: info.fpName, uuid: info.fpUuid, source: '' }),
+    Footprints: '[]'
+  };
+  if (info.value) devAttrs.Value = info.value;
+  const head = {
+    head: { type: 'DOCHEAD' },
+    body: {
+      docType: 'DEVICE',
+      client: info.client || '6b69636164326570',
+      uuid: devUuid,
+      updateTime: now,
+      version: String(now),
+      editVersion: '4.1.36',
+      user: {}
+    },
+    type: 'DOCHEAD'
+  };
+  const meta = {
+    head: { type: 'META', ticket: 1, id: 'META' },
+    body: {
+      title: info.devTitle,
+      description: '',
+      tags: [],
+      source: '',
+      images: [],
+      attributes: devAttrs
+    },
+    ticket: 1,
+    id: 'META',
+    type: 'META'
+  };
+  return { head, records: [head, meta] };
+}
+
+function rebuildDocDevices(docs, unifiedByUuid, replacedMap, finalDoc) {
+  // Collect DEVICE uuids still referenced by ANY component in the final doc
+  // (frames, power flags, netports, unpaired components, and paired components).
+  const attrByParent = indexAttrsByParent(finalDoc);
+  const usedDevUuids = new Set();
+  for (const r of finalDoc.records) {
+    if (r.type !== 'COMPONENT' || !r.body) continue;
+    const attrs = attrByParent.get(r.id) || {};
+    if (attrs.Device && attrs.Device.body && attrs.Device.body.value) {
+      usedDevUuids.add(attrs.Device.body.value);
+    }
+    const dn = parseJsonObj(r.body.attrs && r.body.attrs.DeviceName);
+    if (dn && dn.uuid) usedDevUuids.add(dn.uuid);
+  }
+
+  const emitted = new Set();
+  const out = [];
+  const lastIdx = docs.length - 1;
+  for (let i = 0; i < lastIdx; i++) {
+    const d = docs[i];
+    if (d.head.body.docType !== 'DEVICE') {
+      out.push(d);
+      continue;
+    }
+    const du = d.head.body.uuid;
+    if (unifiedByUuid.has(du)) {
+      if (!emitted.has(du)) {
+        out.push(cloneDoc(unifiedByUuid.get(du)));
+        emitted.add(du);
+      }
+    } else if (usedDevUuids.has(du)) {
+      out.push(d);
+    }
+    // Insert unified docs that replaced this old DEVICE doc right at its slot
+    // so relative ordering (e.g. first PCB component's DEVICE doc first) stays stable.
+    const repls = replacedMap.get(du);
+    if (repls) {
+      for (const u of repls) {
+        if (!emitted.has(u) && unifiedByUuid.has(u)) {
+          out.push(cloneDoc(unifiedByUuid.get(u)));
+          emitted.add(u);
+        }
+      }
     }
   }
-  let n = 0;
-  const seen = new Set();
-  for (const r of recs) {
-    if (r.type !== 'COMPONENT' || !r.body || !r.body.attrs) continue;
-    const desig = (attrByParent.get(r.id) || {})['Designator'];
+  for (const [u, doc] of unifiedByUuid) {
+    if (!emitted.has(u)) {
+      out.push(cloneDoc(doc));
+      emitted.add(u);
+    }
+  }
+  out.push(docs[lastIdx]);
+  return out;
+}
+
+// Per-board post-pass: pair schematic components with PCB components by
+// designator, assign one unified DEVICE uuid per (schSymUuid, pcbFpUuid) pair,
+// update both sides' COMPONENT Device/Footprint bindings, and embed the
+// complete DEVICE doc (with both Symbol & Footprint attributes) into both
+// .esch2 and .epcb2.
+function unifyBoardDevices(project, pcb, log) {
+  const pcbFile = project.pcbFile(pcb);
+  let pcbRecs;
+  try { pcbRecs = readRecords(pcbFile); } catch (e) { return 0; }
+  const pcbDocs = splitDocSegments(pcbRecs);
+  if (!pcbDocs.length || pcbDocs[pcbDocs.length - 1].head.body.docType !== 'PCB') return 0;
+  const pcbDoc = pcbDocs[pcbDocs.length - 1];
+
+  const fpTitleByUuid = new Map();
+  for (const d of pcbDocs) {
+    if (d.head.body.docType === 'FOOTPRINT') {
+      const m = docMeta(d);
+      fpTitleByUuid.set(d.head.body.uuid, (m && m.body && m.body.title) || '');
+    }
+  }
+  const pcbAttrByParent = indexAttrsByParent(pcbDoc);
+  const pcbByDesig = new Map();
+  for (const r of pcbDoc.records) {
+    if (r.type !== 'COMPONENT' || !r.body) continue;
+    const attrs = pcbAttrByParent.get(r.id) || {};
+    const bodyAttrs = r.body.attrs || {};
+    const desig = (attrs.Designator && attrs.Designator.body.value) || bodyAttrs['Unique ID'] || '';
     if (!desig) continue;
-    const fp = fpMap.get(desig);
-    if (!fp) continue;
-    let cur = {};
-    try { cur = JSON.parse(r.body.attrs.FootprintName) || {}; } catch (e) { cur = {}; }
-    cur.uuid = fp.uuid;
-    if (!cur.name && fp.name) cur.name = fp.name;
-    if (cur.source == null) cur.source = '';
-    r.body.attrs.FootprintName = JSON.stringify(cur);
-    seen.add(r.id);
-    n++;
+    const dn = parseJsonObj(bodyAttrs.DeviceName) || {};
+    const fpUuid = (attrs.Footprint && attrs.Footprint.body.value) || '';
+    const devUuid = (attrs.Device && attrs.Device.body.value) || dn.uuid || '';
+    if (!fpUuid) continue;
+    const fpName = fpTitleByUuid.get(fpUuid) || dn.name || '';
+    let list = pcbByDesig.get(desig);
+    if (!list) { list = []; pcbByDesig.set(desig, list); }
+    list.push({ comp: r, attrs, desig, fpUuid, oldDevUuid: devUuid, fpName });
   }
-  // Also fill the component's "Footprint" ATTR (the footprint DOC uuid) so the
-  // client resolves the schematic netlist against the paired PCB footprint.
-  for (const r of recs) {
-    if (r.type === 'ATTR' && r.body && r.body.key === 'Footprint' && seen.has(r.body.parentId)) {
-      const desig = (attrByParent.get(r.body.parentId) || {})['Designator'];
-      const fp = fpMap.get(desig);
-      if (fp && fp.uuid) r.body.value = fp.uuid;
+  if (!pcbByDesig.size) return 0;
+
+  // Gather all schematic sheets on the same board.
+  const profile = project.profile.profile;
+  const sheetStates = [];
+  for (const sch of Object.values(profile.schematics)) {
+    if (sch.board !== pcb.board) continue;
+    for (const sheet of Object.values(profile.sheets)) {
+      if (sheet.schematic_uuid !== sch.uuid) continue;
+      let file;
+      try { file = project.sheetFile(sheet); } catch (e) { continue; }
+      let recs;
+      try { recs = readRecords(file); } catch (e) { continue; }
+      const docs = splitDocSegments(recs);
+      if (!docs.length || docs[docs.length - 1].head.body.docType !== 'SCH_PAGE') continue;
+      const pageDoc = docs[docs.length - 1];
+      const symByUuid = new Map();
+      const devByUuid = new Map();
+      for (const d of docs) {
+        const dt = d.head.body.docType;
+        if (dt === 'SYMBOL') {
+          const m = docMeta(d);
+          symByUuid.set(d.head.body.uuid, {
+            uuid: d.head.body.uuid,
+            title: (m && m.body && m.body.title) || '',
+            docType: m && m.body ? m.body.docType : null
+          });
+        } else if (dt === 'DEVICE') {
+          devByUuid.set(d.head.body.uuid, d);
+        }
+      }
+      const attrByParent = indexAttrsByParent(pageDoc);
+      const regularComps = [];
+      for (const r of pageDoc.records) {
+        if (r.type !== 'COMPONENT' || !r.body) continue;
+        if (r.body.zIndex === null) continue; // drawing sheet frame
+        const bodyAttrs = r.body.attrs || {};
+        if (bodyAttrs.DeviceName === null) continue; // power flag / PWR_FLAG
+        const attrs = attrByParent.get(r.id) || {};
+        const desig = attrs.Designator && attrs.Designator.body.value;
+        const symUuid = attrs.Symbol && attrs.Symbol.body.value;
+        const devUuid = attrs.Device && attrs.Device.body.value;
+        if (!desig || !symUuid || !devUuid) continue;
+        const symInfo = symByUuid.get(symUuid);
+        if (symInfo && NON_PAIRABLE_SYMBOL_DOCTYPES.has(symInfo.docType)) continue;
+        regularComps.push({ comp: r, attrs, desig, symUuid, oldDevUuid: devUuid, symInfo });
+      }
+      sheetStates.push({
+        sch, sheet, file, docs, pageDoc, symByUuid, devByUuid, regularComps,
+        unifiedByUuid: new Map(),
+        replacedDevMap: new Map(),
+        changed: 0
+      });
     }
   }
-  if (n) writeRecords(schFile, recs);
-  return n;
+  if (!sheetStates.length) return 0;
+
+  // Identify paired vs unpaired components first so we never clobber a DEVICE
+  // uuid that is still referenced by an unpaired SCH-only or PCB-only component.
+  const pairedDesigs = new Set();
+  const unpairedSchDesigs = new Set();
+  const unpairedSchDevUuids = new Set();
+  for (const st of sheetStates) {
+    for (const c of st.regularComps) {
+      if (pcbByDesig.has(c.desig)) {
+        pairedDesigs.add(c.desig);
+      } else {
+        unpairedSchDesigs.add(c.desig);
+        unpairedSchDevUuids.add(c.oldDevUuid);
+      }
+    }
+  }
+  const unpairedPcbDesigs = new Set();
+  const unpairedPcbDevUuids = new Set();
+  for (const [desig, list] of pcbByDesig) {
+    if (!pairedDesigs.has(desig)) {
+      unpairedPcbDesigs.add(desig);
+      for (const p of list) if (p.oldDevUuid) unpairedPcbDevUuids.add(p.oldDevUuid);
+    }
+  }
+
+  // Allocate one unified DEVICE per (schSymUuid, pcbFpUuid) pair.
+  const pairMap = new Map(); // `${symUuid}\0${fpUuid}` -> { devUuid, devTitle, fpName, doc }
+  const claimedDevUuids = new Set();
+  const pcbAssignedByDesig = new Map(); // desig -> { file, symUuid }
+  const pcbUnifiedByUuid = new Map();
+  const pcbReplacedDevMap = new Map();
+  const now = Date.now();
+  let pcbChanged = 0;
+
+  const addReplaced = (map, oldUuid, newUuid) => {
+    if (!oldUuid || oldUuid === newUuid) return;
+    let arr = map.get(oldUuid);
+    if (!arr) { arr = []; map.set(oldUuid, arr); }
+    if (!arr.includes(newUuid)) arr.push(newUuid);
+  };
+
+  for (const st of sheetStates) {
+    for (const sc of st.regularComps) {
+      const pcbEntries = pcbByDesig.get(sc.desig);
+      if (!pcbEntries || !pcbEntries.length) continue;
+      const primaryPcb = pcbEntries[0];
+
+      // Guard: if the same designator spans two different schematic files with
+      // different symbol docs, keep the first sheet's PCB binding and only
+      // backfill the footprint reference on the secondary sheet.
+      const prevAssign = pcbAssignedByDesig.get(sc.desig);
+      if (prevAssign && (prevAssign.file !== st.file || prevAssign.symUuid !== sc.symUuid)) {
+        warn(`link: component ${sc.desig} spans multiple schematic sheets; keeping PCB device from the first sheet`);
+        const curFp = parseJsonObj(sc.comp.body.attrs && sc.comp.body.attrs.FootprintName) || {};
+        const fpName = curFp.name || primaryPcb.fpName || '';
+        sc.comp.body.attrs.FootprintName = JSON.stringify({ uuid: primaryPcb.fpUuid, name: fpName, source: curFp.source || '' });
+        if (sc.attrs.Footprint) sc.attrs.Footprint.body.value = primaryPcb.fpUuid;
+        st.changed++;
+        continue;
+      }
+
+      const pairKey = sc.symUuid + '\u0000' + primaryPcb.fpUuid;
+      let entry = pairMap.get(pairKey);
+      if (!entry) {
+        const schDevDoc = st.devByUuid.get(sc.oldDevUuid);
+        const schDevMeta = docMeta(schDevDoc);
+        const schDevAttrs = (schDevMeta && schDevMeta.body && schDevMeta.body.attributes) || {};
+        const curSchDevName = parseJsonObj(sc.comp.body.attrs && sc.comp.body.attrs.DeviceName) || {};
+        const curSchFpName = parseJsonObj(sc.comp.body.attrs && sc.comp.body.attrs.FootprintName) || {};
+        const devMetaFpName = parseJsonObj(schDevAttrs.FootprintName) || {};
+        const devMetaSymName = parseJsonObj(schDevAttrs.SymbolName) || {};
+
+        let unifiedDevUuid = '';
+        if (sc.oldDevUuid && !claimedDevUuids.has(sc.oldDevUuid)
+          && !unpairedSchDevUuids.has(sc.oldDevUuid) && !unpairedPcbDevUuids.has(sc.oldDevUuid)) {
+          unifiedDevUuid = sc.oldDevUuid;
+        } else if (primaryPcb.oldDevUuid && !claimedDevUuids.has(primaryPcb.oldDevUuid)
+          && !unpairedSchDevUuids.has(primaryPcb.oldDevUuid) && !unpairedPcbDevUuids.has(primaryPcb.oldDevUuid)) {
+          unifiedDevUuid = primaryPcb.oldDevUuid;
+        } else {
+          unifiedDevUuid = uuid(16);
+        }
+        claimedDevUuids.add(unifiedDevUuid);
+
+        const devTitle = (schDevMeta && schDevMeta.body && schDevMeta.body.title)
+          || curSchDevName.name || primaryPcb.fpName || sc.desig;
+        const symName = devMetaSymName.name || (sc.symInfo && sc.symInfo.title) || devTitle;
+        const fpName = curSchFpName.name || devMetaFpName.name || primaryPcb.fpName || '';
+        const compValue = (sc.attrs.Name && sc.attrs.Name.body.value) || '';
+        const client = (schDevDoc && schDevDoc.head && schDevDoc.head.body && schDevDoc.head.body.client) || '6b69636164326570';
+
+        const doc = buildUnifiedDeviceDoc(unifiedDevUuid, {
+          now, client, designator: sc.desig,
+          devTitle, symUuid: sc.symUuid, symName,
+          fpUuid: primaryPcb.fpUuid, fpName, value: compValue
+        });
+        entry = { devUuid: unifiedDevUuid, devTitle, fpName, fpUuid: primaryPcb.fpUuid, doc };
+        pairMap.set(pairKey, entry);
+      }
+
+      // Update schematic COMPONENT & ATTRs
+      const curFp = parseJsonObj(sc.comp.body.attrs && sc.comp.body.attrs.FootprintName) || {};
+      const fpNameForComp = curFp.name || entry.fpName;
+      sc.comp.body.attrs.DeviceName = JSON.stringify({ uuid: entry.devUuid, name: entry.devTitle, source: '' });
+      sc.comp.body.attrs.FootprintName = JSON.stringify({ uuid: entry.fpUuid, name: fpNameForComp, source: curFp.source || '' });
+      if (sc.attrs.Device) sc.attrs.Device.body.value = entry.devUuid;
+      if (sc.attrs.Footprint) sc.attrs.Footprint.body.value = entry.fpUuid;
+      st.unifiedByUuid.set(entry.devUuid, entry.doc);
+      addReplaced(st.replacedDevMap, sc.oldDevUuid, entry.devUuid);
+      st.changed++;
+
+      // Update matching PCB COMPONENT(s) & ATTRs
+      if (!prevAssign) {
+        pcbAssignedByDesig.set(sc.desig, { file: st.file, symUuid: sc.symUuid });
+        for (const pe of pcbEntries) {
+          pe.comp.body.attrs.DeviceName = JSON.stringify({ uuid: entry.devUuid, name: entry.devTitle, source: '' });
+          if (pe.attrs.Device) pe.attrs.Device.body.value = entry.devUuid;
+          pcbUnifiedByUuid.set(entry.devUuid, entry.doc);
+          addReplaced(pcbReplacedDevMap, pe.oldDevUuid, entry.devUuid);
+          pcbChanged++;
+        }
+      }
+    }
+
+    if (st.changed) {
+      const rebuilt = rebuildDocDevices(st.docs, st.unifiedByUuid, st.replacedDevMap, st.pageDoc);
+      writeRecords(st.file, rebuilt.flatMap(d => d.records));
+      log(`  link: ${st.sch.name}/${st.sheet.title} <-> ${pcb.title} devices (${st.changed})`);
+    }
+  }
+
+  if (pcbChanged) {
+    const rebuiltPcb = rebuildDocDevices(pcbDocs, pcbUnifiedByUuid, pcbReplacedDevMap, pcbDoc);
+    writeRecords(pcbFile, rebuiltPcb.flatMap(d => d.records));
+  }
+
+  if (unpairedSchDesigs.size) {
+    const sample = [...unpairedSchDesigs].slice(0, 10).join(', ') + (unpairedSchDesigs.size > 10 ? ', ...' : '');
+    warn(`link: ${pcb.title} has ${unpairedSchDesigs.size} schematic-only component(s) left unchanged: ${sample}`);
+  }
+  if (unpairedPcbDesigs.size) {
+    const sample = [...unpairedPcbDesigs].slice(0, 10).join(', ') + (unpairedPcbDesigs.size > 10 ? ', ...' : '');
+    warn(`link: ${pcb.title} has ${unpairedPcbDesigs.size} PCB-only component(s) left unchanged: ${sample}`);
+  }
+
+  return pcbChanged;
 }
 
 async function convertProject(srcArg, dstArg, opts = {}) {
@@ -511,24 +831,12 @@ async function convertProject(srcArg, dstArg, opts = {}) {
     });
   }
 
-  // Post-pass: per board, copy each PCB component's footprint uuid into the
-  // matching schematic components (by designator). This makes the schematic
-  // netlist resolvable and identical to the PCB netlist, so the client links the
-  // two and "import changes" no longer wipes the PCB components.
+  // Post-pass: per board, unify Device documents between schematic sheets and
+  // PCB by designator so both sides share the same Device uuid and both
+  // .esch2/.epcb2 embed the complete DEVICE doc (Symbol + Footprint bindings).
   const profile = project.profile.profile;
   for (const pcb of Object.values(profile.pcbs)) {
-    const fpMap = fpUuidByDesignator(project.pcbFile(pcb));
-    if (!fpMap.size) continue;
-    for (const sch of Object.values(profile.schematics)) {
-      if (sch.board !== pcb.board) continue;
-      for (const sheet of Object.values(profile.sheets)) {
-        if (sheet.schematic_uuid !== sch.uuid) continue;
-        let f;
-        try { f = project.sheetFile(sheet); } catch (e) { continue; }
-        const n = backfillSchematicFootprints(f, fpMap);
-        if (n) log(`  link: ${sch.name}/${sheet.title} <- ${pcb.title} footprints (${n})`);
-      }
-    }
+    unifyBoardDevices(project, pcb, log);
   }
   project.save();
 

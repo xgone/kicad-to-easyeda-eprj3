@@ -212,12 +212,13 @@ function main() {
     const compDevMeta = compDev && compDev.records.find(r => r.type === 'META');
     const compDevFp = compDevMeta && compDevMeta.body.attributes && compDevMeta.body.attributes.FootprintName;
     const devFp = compDevFp ? JSON.parse(compDevFp) : null;
-    assert(!!devFp && devFp.name === 'Package:R_0805' && devFp.uuid === '',
-      'DEVICE META.attributes.FootprintName carries the symbol footprint name');
+    assert(!!devFp && devFp.name === 'Package:R_0805' && /^[0-9a-f]{16}$/.test(devFp.uuid),
+      'DEVICE META.attributes.FootprintName carries the symbol footprint name and paired PCB footprint uuid',
+      JSON.stringify(compDevFp));
     assert(typeof comp.body.zIndex === 'number', 'COMPONENT carries a numeric zIndex (official exports)');
     const compFp = comp.body.attrs.FootprintName ? JSON.parse(comp.body.attrs.FootprintName) : null;
-    assert(!!compFp && compFp.name === 'Package:R_0805' && compFp.uuid === '' && compFp.source === '',
-      'COMPONENT.attrs.FootprintName carries the KiCad footprint name in the official JSON string form',
+    assert(!!compFp && compFp.name === 'Package:R_0805' && compFp.uuid === devFp.uuid && compFp.source === '',
+      'COMPONENT.attrs.FootprintName carries the KiCad footprint name and paired footprint uuid in JSON string form',
       JSON.stringify(comp.body.attrs.FootprintName));
     const symAttr = pageDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Symbol' && r.body.parentId === comp.head.id);
     const devAttr = pageDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Device' && r.body.parentId === comp.head.id);
@@ -348,6 +349,24 @@ function main() {
       'custom pad keeps a circular anchor PAD');
     const pcbDevName = pcbComp && JSON.parse(pcbComp.body.attrs.DeviceName);
     assert(pcbDevName && pcbDevName.uuid === pcbDevDocs[0].head.body.uuid, 'PCB COMPONENT DeviceName references the DEVICE doc');
+    // Unified DEVICE doc linkage between schematic and PCB (same board, paired R1)
+    const pcbDevAttr = pcbDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Device' && r.body.parentId === pcbComp.head.id);
+    const pcbFpAttr = pcbDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Footprint' && r.body.parentId === pcbComp.head.id);
+    const schFpAttr = pageDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Footprint' && r.body.parentId === comp.head.id);
+    const pcbR1Dev = pcbDevDocs.find(d => d.head.body.uuid === pcbDevAttr.body.value);
+    const pcbR1DevMeta = pcbR1Dev && pcbR1Dev.records.find(r => r.type === 'META');
+    assert(!!devAttr && !!pcbDevAttr && devAttr.body.value === pcbDevAttr.body.value
+      && devName.uuid === pcbDevName.uuid && devAttr.body.value === pcbDevName.uuid,
+      'paired component shares one unified Device uuid on schematic and PCB',
+      JSON.stringify({ schDev: devAttr && devAttr.body.value, pcbDev: pcbDevAttr && pcbDevAttr.body.value }));
+    assert(!!compDevMeta && !!pcbR1DevMeta
+      && JSON.stringify(compDevMeta.body) === JSON.stringify(pcbR1DevMeta.body)
+      && compDevMeta.body.attributes.Symbol === symDoc.head.body.uuid
+      && compDevMeta.body.attributes.Footprint === fpDoc.head.body.uuid
+      && schFpAttr && schFpAttr.body.value === fpDoc.head.body.uuid
+      && pcbFpAttr && pcbFpAttr.body.value === fpDoc.head.body.uuid,
+      'unified DEVICE doc exists identically in .esch2 and .epcb2 with Symbol and Footprint uuids',
+      JSON.stringify(compDevMeta && compDevMeta.body.attributes));
     const padNet = pcbDoc.records.find(r => r.type === 'PAD_NET');
     assert(padNet && padNet.head.id.includes(pcbComp.head.id) && padNet.head.id.includes('"1"') && padNet.body.padNet === 'GND',
       'PAD_NET links component pad to its net');
@@ -1400,6 +1419,135 @@ function main() {
       && pcbSubBoards.some(b => b.title === 'only_pcb'),
       'PCB-only subfolder in a parent directory becomes its own project board',
       pcbSubBoards.map(b => b.title).join(','));
+
+    // ---- unified DEVICE doc regression (multi-unit, 1:N split, unpaired, power, multi-board) ----
+    const unifyDir = path.join(tmp, 'unify-dev');
+    fs.mkdirSync(unifyDir, { recursive: true });
+    fs.writeFileSync(path.join(unifyDir, 'u.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols
+    (symbol "t:R" (property "Reference" "R")
+      (symbol "R_1_1"
+        (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+        (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2"))))
+    (symbol "t:DUAL" (property "Reference" "U")
+      (symbol "DUAL_1_1"
+        (pin passive line (at -2.54 0 0) (length 1.27) (name "A") (number "1")))
+      (symbol "DUAL_2_1"
+        (pin passive line (at -2.54 0 0) (length 1.27) (name "B") (number "2"))))
+    (symbol "power:GND" (power) (property "Reference" "#PWR") (property "Value" "GND")
+      (symbol "GND_1_1" (pin power_in line (at 0 0 270) (length 0) (name "GND") (number "1"))))
+  )
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "10k") (property "Footprint" "R_0603"))
+  (symbol (lib_id "t:R") (at 40 20 0) (unit 1) (property "Reference" "R2") (property "Value" "4.7k") (property "Footprint" "R_0603"))
+  (symbol (lib_id "t:R") (at 60 20 0) (unit 1) (property "Reference" "R99") (property "Value" "0R") (property "Footprint" "R_0603"))
+  (symbol (lib_id "t:DUAL") (at 20 40 0) (unit 1) (property "Reference" "U4") (property "Value" "LM358") (property "Footprint" "SOIC-8"))
+  (symbol (lib_id "t:DUAL") (at 40 40 0) (unit 2) (property "Reference" "U4") (property "Value" "LM358") (property "Footprint" "SOIC-8"))
+  (symbol (lib_id "power:GND") (at 20 60 0) (unit 1) (property "Reference" "#PWR01") (property "Value" "GND"))
+)`);
+    fs.writeFileSync(path.join(unifyDir, 'u.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 30 20) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R1") (property "Value" "10k")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu")))
+  (footprint "R_0603" (layer "F.Cu") (at 10 5 0) (property "Reference" "R2") (property "Value" "4.7k")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu")))
+  (footprint "SOIC-8" (layer "F.Cu") (at 15 10 0) (property "Reference" "U4") (property "Value" "LM358")
+    (pad "1" smd rect (at -1 0 0) (size 0.8 0.8) (layers "F.Cu"))
+    (pad "2" smd rect (at 1 0 0) (size 0.8 0.8) (layers "F.Cu")))
+  (footprint "C_0603" (layer "F.Cu") (at 20 5 0) (property "Reference" "C99") (property "Value" "100nF")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu")))
+)`);
+    const unifyOut = path.join(tmp, 'unify-dev-out');
+    const unifyRun = run([SCRIPTS + '/convert-kicad.js', 'convert', unifyDir, unifyOut, '--project-name', 'unify']);
+    const uSchDocs = docSegments(readRecords(path.join(unifyOut, 'sch', 'u', 'u.esch2')));
+    const uPcbDocs = docSegments(readRecords(path.join(unifyOut, 'pcb', 'PCB1.epcb2')));
+    const uSchPage = uSchDocs[uSchDocs.length - 1];
+    const uPcbDoc = uPcbDocs[uPcbDocs.length - 1];
+    const uSchDevs = new Map(uSchDocs.filter(d => d.head.body.docType === 'DEVICE').map(d => [d.head.body.uuid, d]));
+    const uPcbDevs = new Map(uPcbDocs.filter(d => d.head.body.docType === 'DEVICE').map(d => [d.head.body.uuid, d]));
+    const uAttrs = doc => {
+      const m = new Map();
+      for (const r of doc.records) {
+        if (r.type === 'ATTR' && r.body && r.body.parentId) {
+          if (!m.has(r.body.parentId)) m.set(r.body.parentId, {});
+          m.get(r.body.parentId)[r.body.key] = r.body.value;
+        }
+      }
+      return m;
+    };
+    const uSchA = uAttrs(uSchPage);
+    const uPcbA = uAttrs(uPcbDoc);
+    const uSchByD = d => uSchPage.records.filter(r => r.type === 'COMPONENT' && (uSchA.get(r.head.id) || {}).Designator === d);
+    const uPcbByD = d => uPcbDoc.records.find(r => r.type === 'COMPONENT' && (uPcbA.get(r.head.id) || {}).Designator === d);
+    for (const d of ['R1', 'R2', 'U4']) {
+      const scs = uSchByD(d);
+      const pc = uPcbByD(d);
+      const pA = uPcbA.get(pc.head.id);
+      const pDn = JSON.parse(pc.body.attrs.DeviceName);
+      const allMatch = scs.length > 0 && scs.every(sc => {
+        const sA = uSchA.get(sc.head.id);
+        const sDn = JSON.parse(sc.body.attrs.DeviceName);
+        const sDev = uSchDevs.get(sA.Device);
+        const pDev = uPcbDevs.get(pA.Device);
+        const sMeta = sDev && sDev.records.find(r => r.type === 'META');
+        const pMeta = pDev && pDev.records.find(r => r.type === 'META');
+        return sA.Device === pA.Device && sDn.uuid === pA.Device && pDn.uuid === pA.Device
+          && sA.Footprint === pA.Footprint
+          && !!sMeta && !!pMeta && JSON.stringify(sMeta.body) === JSON.stringify(pMeta.body)
+          && sMeta.body.attributes.Symbol === sA.Symbol
+          && sMeta.body.attributes.Footprint === pA.Footprint;
+      });
+      assert(allMatch, `unified DEVICE check passes for paired ${d} (sch==pcb, dual embedded, Symbol+Footprint valid)`);
+    }
+    // R1 (10k) and R2 (4.7k) split from one schematic DEVICE into two distinct unified DEVICEs
+    const r1Dev = uSchA.get(uSchByD('R1')[0].head.id).Device;
+    const r2Dev = uSchA.get(uSchByD('R2')[0].head.id).Device;
+    const r99Dev = uSchA.get(uSchByD('R99')[0].head.id).Device;
+    const c99Dev = uPcbA.get(uPcbByD('C99').head.id).Device;
+    assert(r1Dev !== r2Dev && r1Dev !== r99Dev && r2Dev !== r99Dev && uSchDevs.has(r99Dev) && !uPcbDevs.has(r99Dev),
+      '1:N PCB footprint split creates distinct unified DEVICE docs without clobbering SCH-only R99',
+      JSON.stringify({ r1Dev, r2Dev, r99Dev }));
+    assert(uPcbDevs.has(c99Dev) && !uSchDevs.has(c99Dev),
+      'PCB-only C99 keeps its original PCB DEVICE doc untouched');
+    const u4Units = uSchByD('U4');
+    assert(u4Units.length === 2 && uSchA.get(u4Units[0].head.id).Device === uSchA.get(u4Units[1].head.id).Device,
+      'multi-unit component U4 units share one unified DEVICE doc with PCB U4');
+    assert(/schematic-only/i.test((unifyRun.stdout || '') + (unifyRun.stderr || ''))
+      && /PCB-only/i.test((unifyRun.stdout || '') + (unifyRun.stderr || '')),
+      'unpaired SCH-only and PCB-only components emit warnings', (unifyRun.stderr || '').slice(0, 300));
+    const uPowerComp = uSchPage.records.find(r => r.type === 'COMPONENT' && r.body.attrs && r.body.attrs.DeviceName === null);
+    assert(!!uPowerComp && uPowerComp.body.attrs.FootprintName === null,
+      'power symbol stays untouched by Device unification');
+
+    // Multi-board isolation: two boards with identical designator R1 do not cross-link devices
+    const mbIsoDir = path.join(tmp, 'mb-dev-iso');
+    fs.mkdirSync(path.join(mbIsoDir, 'a'), { recursive: true });
+    fs.mkdirSync(path.join(mbIsoDir, 'b'), { recursive: true });
+    fs.writeFileSync(path.join(mbIsoDir, 'a', 'alpha.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(mbIsoDir, 'a', 'alpha.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(mbIsoDir, 'b', 'beta.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(mbIsoDir, 'b', 'beta.kicad_pcb'), unitPcb('R1'));
+    const mbIsoOut = path.join(tmp, 'mb-dev-iso-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', mbIsoDir, mbIsoOut, '--project-name', 'mbiso']);
+    const mbIsoIdx = JSON.parse(fs.readFileSync(path.join(mbIsoOut, 'mbiso.eprj3'), 'utf8'));
+    const mbBoardDevs = [];
+    for (const b of Object.values(mbIsoIdx.profile.boards)) {
+      const bSch = Object.values(mbIsoIdx.profile.schematics).find(s => s.board === b.uuid);
+      const bPcb = Object.values(mbIsoIdx.profile.pcbs).find(p => p.board === b.uuid);
+      const sDoc = docSegments(readRecords(path.join(mbIsoOut, 'sch', bSch.name, bSch.name + '.esch2'))).pop();
+      const pDoc = docSegments(readRecords(path.join(mbIsoOut, 'pcb', bPcb.title + '.epcb2'))).pop();
+      const sA = uAttrs(sDoc), pA = uAttrs(pDoc);
+      const sR1 = sDoc.records.find(r => r.type === 'COMPONENT' && (sA.get(r.head.id) || {}).Designator === 'R1');
+      const pR1 = pDoc.records.find(r => r.type === 'COMPONENT' && (pA.get(r.head.id) || {}).Designator === 'R1');
+      mbBoardDevs.push({ title: b.title, schDev: sA.get(sR1.head.id).Device, pcbDev: pA.get(pR1.head.id).Device });
+    }
+    assert(mbBoardDevs.length === 2
+      && mbBoardDevs.every(x => x.schDev && x.schDev === x.pcbDev)
+      && mbBoardDevs[0].schDev !== mbBoardDevs[1].schDev,
+      'multi-board projects unify devices strictly within each board (no cross-board linkage)',
+      JSON.stringify(mbBoardDevs));
 
     // ---- pour fineness option ----
     const fineDst = path.join(tmp, 'conv-fine');
