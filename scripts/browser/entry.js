@@ -73,6 +73,7 @@ async function doConvertProjectFiles(input) {
     const out = vfs.collect('/out').map(f => ({ path: projectName + '/' + f.path, data: f.data }));
     return {
       projectName,
+      boards: result.boards,
       schematics: result.schematics,
       pcbs: result.pcbs,
       failures: result.failures,

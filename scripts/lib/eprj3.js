@@ -150,22 +150,39 @@ class Project {
     fs.writeFileSync(this.indexFile, JSON.stringify(this.profile, null, 2));
   }
 
-  ensureSchematic(name) {
+  // Get-or-create a board by title. Multi-project directories map one board per
+  // KiCad project unit; a single project keeps the historical auto-created
+  // "Board1" (see ensureSchematic).
+  ensureBoard(title) {
+    const t = title || 'Board1';
+    let board = Object.values(this.profile.profile.boards).find(b => b.title === t);
+    if (board) return board;
+    const boardUuid = uuid(16);
+    board = { uuid: boardUuid, title: t, zIndex: Object.keys(this.profile.profile.boards).length + 1 };
+    this.profile.profile.boards[boardUuid] = board;
+    this.save();
+    return board;
+  }
+
+  // boardUuid is optional: an explicit board keeps every schematic of one
+  // KiCad project unit together; omitted, the historical behaviour applies
+  // (reuse boards[0], or auto-create "Board1" when there is none).
+  ensureSchematic(name, boardUuid) {
     let sch = Object.values(this.profile.profile.schematics).find(s => s.name === name);
     if (sch) return sch;
     sch = {
       uuid: uuid(16),
       name,
-      board: Object.keys(this.profile.profile.boards)[0] || '',
+      board: boardUuid || Object.keys(this.profile.profile.boards)[0] || '',
       source: '',
       version: String(Date.now()),
       updateTime: Date.now()
     };
     this.profile.profile.schematics[sch.uuid] = sch;
-    if (!Object.keys(this.profile.profile.boards).length) {
-      const boardUuid = uuid(16);
-      this.profile.profile.boards[boardUuid] = { uuid: boardUuid, title: 'Board1', zIndex: 1 };
-      sch.board = boardUuid;
+    if (!sch.board) {
+      const boardUuid2 = uuid(16);
+      this.profile.profile.boards[boardUuid2] = { uuid: boardUuid2, title: 'Board1', zIndex: 1 };
+      sch.board = boardUuid2;
     }
     const dir = path.join(this.rootDir, 'sch', name);
     fs.mkdirSync(dir, { recursive: true });
@@ -206,13 +223,13 @@ class Project {
     return path.join(this.rootDir, 'sch', sch.name, `${sheet.title}.esch2`);
   }
 
-  ensurePcb(name) {
+  ensurePcb(name, boardUuid) {
     let pcb = Object.values(this.profile.profile.pcbs).find(p => p.title === name);
     if (pcb) return pcb;
     pcb = {
       uuid: uuid(16),
       title: name,
-      board: Object.keys(this.profile.profile.boards)[0] || '',
+      board: boardUuid || Object.keys(this.profile.profile.boards)[0] || '',
       parent_uuid: '',
       source: '',
       version: String(Date.now()),

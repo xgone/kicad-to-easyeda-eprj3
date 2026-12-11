@@ -80,6 +80,8 @@ async function main() {
     assert(!!parsed && parsed.name === 'kicad-project', 'in-memory index parses');
     assert((result.warningCount | 0) === 0 && (result.failures || []).length === 0,
       'example project converts without warnings/failures');
+    assert(Array.isArray(result.boards) && result.boards.length === 1 && result.boards[0].title === 'Board1',
+      'in-memory conversion exposes boards metadata', JSON.stringify(result.boards));
 
     // ---- browser code path (no Node module/fs bindings) ----
     const vm = require('vm');

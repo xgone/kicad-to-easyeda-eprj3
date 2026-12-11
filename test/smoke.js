@@ -77,6 +77,7 @@ const kicadSchSample = `(kicad_sch (version 20230121) (generator eeschema)
     )
   )
   (wire (pts (xy 10 10) (xy 20 10)))
+  (wire (pts (xy 30 46.19) (xy 35 46.19) (xy 35 53.81) (xy 30 53.81)))
   (bus (pts (xy 10 20) (xy 20 20)))
   (bus_entry (at 10 20) (size 2.54 2.54) (stroke (width 0) (type default)))
   (junction (at 15 10) (diameter 0) (color 0 0 0 0))
@@ -353,6 +354,21 @@ function main() {
     assert(pcbDoc.records.some(r => r.type === 'NET' && r.head.id === JSON.stringify(['NET','GND'])), 'NET index record exists for used nets');
     const desig = pcbDoc.records.find(r => r.type === 'ATTR' && r.body.key === 'Designator');
     assert(desig && desig.body.value === 'R1' && desig.body.parentId === pcbComp.head.id, 'PCB Designator ATTR linked to COMPONENT');
+    // The schematic netlist is what the client derives nets from and a pad only
+    // matches through its net name, so every net referenced by a pad whose
+    // component exists in the schematic must exist as a schematic NET. PCB-only
+    // footprints (like C9 here, whose pad 47 is on VCC) are excluded.
+    const schDesigs = new Set(pageDoc.records.filter(r => r.type === 'ATTR' && r.body.key === 'Designator').map(r => r.body.value));
+    const pcbDesigByComp = new Map(pcbDoc.records.filter(r => r.type === 'ATTR' && r.body.key === 'Designator').map(r => [r.body.parentId, r.body.value]));
+    const padNetNames = new Set(pcbDoc.records.filter(r => {
+      if (r.type !== 'PAD_NET' || !r.body.padNet) return false;
+      const cid = JSON.parse(r.head.id)[1];
+      return schDesigs.has(pcbDesigByComp.get(cid));
+    }).map(r => r.body.padNet));
+    const schNetNames = new Set(pageDoc.records.filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value));
+    assert(padNetNames.size > 0 && [...padNetNames].every(n => schNetNames.has(n)),
+      'every PCB pad net name of a schematic component exists as a schematic NET (PCB-only excluded)',
+      `pads=${[...padNetNames].join(',')} sch=${[...schNetNames].join(',')}`);
 
     // ---- schematic primitives (new coverage) ----
     const busEntry = pageDoc.records.find(r => r.type === 'BUSENTRY');
@@ -384,8 +400,11 @@ function main() {
     // is anchored to the inner A4 border instead of hanging outside it.
     const framePolys = pageDoc.records.filter(r => r.type === 'POLY' && Array.isArray(r.body.points));
     assert(framePolys.length > 10, 'drawing sheet frame/table is emitted as POLY records', `polys=${framePolys.length}`);
-    assert(pageDoc.records.filter(r => r.type === 'WIRE').length === 2,
-      'drawing sheet lines are POLY, not WIRE (only the sample wire + one label stub)');
+    // Exact WIRE count: sample NET1 wire + global-label GLOB stub + R1's wire.
+    // The drawing-sheet frame itself is POLY, not WIRE.
+    assert(pageDoc.records.filter(r => r.type === 'WIRE').length === 3,
+      'drawing sheet lines are POLY, not WIRE (exact 3 WIRE groups: NET1 wire + GLOB stub + R1 wire)',
+      `wires=${pageDoc.records.filter(r => r.type === 'WIRE').length}`);
     const framePt = (x, y) => framePolys.some(r => r.body.points.some(p => Math.abs(p.x - x) < 0.01 && Math.abs(p.y - y) < 0.01));
     assert(framePt(kicadToSchUnit(297 - 12), flipYSch(210 - 12, 825)),
       'title block bottom-right sits on the inner A4 border');
@@ -1022,6 +1041,365 @@ function main() {
       && Math.abs(r.body.startX - touchX) < 0.001 && Math.abs(r.body.startY - touchY) < 0.001
       && Math.abs(r.body.endY - (touchY + 5)) < 0.001);
     assert(!!stub, 'coincident component pins get a connecting stub wire', JSON.stringify(stub && stub.body));
+
+    // ---- multiple KiCad projects in one source dir → one board each ----
+    // A single directory (flat, or a parent of project folders) can hold several
+    // independent KiCad projects. Each must get its own board with its own
+    // schematic + pcb; putting them all on Board1 breaks DRC/netlist matching.
+    const unitSch = ref => `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1)
+    (property "Reference" "${ref}") (property "Value" "10k")))`;
+    const unitPcb = ref => `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "GND")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0)
+    (property "Reference" "${ref}" (at 5 4 0) (layer "F.SilkS"))
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "GND"))))`;
+    const lastDocRecs = records => { const docs = docSegments(records); return docs.length ? docs[docs.length - 1].records : []; };
+    const lastDocMeta = records => lastDocRecs(records).find(r => r.type === 'META') || null;
+    function assertUnitBoards(outDir, idxName, titles, desigByTitle) {
+      const idx = JSON.parse(fs.readFileSync(path.join(outDir, idxName + '.eprj3'), 'utf8'));
+      const bs = Object.values(idx.profile.boards);
+      const schs = Object.values(idx.profile.schematics);
+      const pcbs = Object.values(idx.profile.pcbs);
+      assert(bs.length === titles.length, `${idxName}: ${titles.length} boards (one per project unit)`, `got=${bs.map(b => b.title).join(',')}`);
+      assert(JSON.stringify(bs.map(b => b.title).sort()) === JSON.stringify([...titles].sort()),
+        `${idxName}: board titles are the project basenames`, bs.map(b => b.title).join(','));
+      for (const b of bs) {
+        const bSch = schs.filter(s => s.board === b.uuid);
+        const bPcb = pcbs.filter(p => p.board === b.uuid);
+        assert(bSch.length === 1 && bPcb.length === 1,
+          `${idxName}/${b.title}: exactly one schematic + one pcb on the board`, `sch=${bSch.length} pcb=${bPcb.length}`);
+        if (bSch.length !== 1 || bPcb.length !== 1) continue;
+        const ecfg = lastDocMeta(readRecords(path.join(outDir, 'sch', bSch[0].name, bSch[0].name + '.ecfg')));
+        const pcbDoc = lastDocMeta(readRecords(path.join(outDir, 'pcb', bPcb[0].title + '.epcb2')));
+        assert(!!ecfg && ecfg.body.board === b.uuid, `${idxName}/${b.title}: ecfg META.board points to the board`);
+        assert(!!pcbDoc && pcbDoc.body.board === b.uuid, `${idxName}/${b.title}: epcb2 META.board points to the board`);
+        const desig = lastDocRecs(readRecords(path.join(outDir, 'pcb', bPcb[0].title + '.epcb2')))
+          .filter(r => r.type === 'ATTR' && r.body.key === 'Designator').map(r => r.body.value);
+        const others = Object.entries(desigByTitle).filter(([t]) => t !== b.title).map(([, v]) => v);
+        assert(desig.includes(desigByTitle[b.title]) && !desig.some(d => others.includes(d)),
+          `${idxName}/${b.title}: its pcb belongs to the same project (${desigByTitle[b.title]})`, desig.join(','));
+      }
+    }
+    // Single project keeps the historical Board1 title (top-level conversion above).
+    assert(boards.length === 1 && boards[0].title === 'Board1',
+      'single-project conversion keeps the historical Board1 board title', JSON.stringify(boards.map(b => b.title)));
+
+    // Flat directory: alpha.* + beta.* pairs.
+    const flatDir = path.join(tmp, 'multi-flat');
+    fs.mkdirSync(flatDir, { recursive: true });
+    fs.writeFileSync(path.join(flatDir, 'alpha.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(flatDir, 'alpha.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(flatDir, 'beta.kicad_sch'), unitSch('R2'));
+    fs.writeFileSync(path.join(flatDir, 'beta.kicad_pcb'), unitPcb('R2'));
+    const flatOut = path.join(tmp, 'multi-flat-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', flatDir, flatOut, '--project-name', 'multi']);
+    assertUnitBoards(flatOut, 'multi', ['alpha', 'beta'], { alpha: 'R1', beta: 'R2' });
+
+    // Parent directory: one project per first-level subfolder.
+    const parentDir = path.join(tmp, 'multi-parent');
+    for (const [sub, name, ref] of [['projA', 'alpha', 'R1'], ['projB', 'beta', 'R2']]) {
+      const d = path.join(parentDir, sub);
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, name + '.kicad_sch'), unitSch(ref));
+      fs.writeFileSync(path.join(d, name + '.kicad_pcb'), unitPcb(ref));
+    }
+    const parentOut = path.join(tmp, 'multi-parent-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', parentDir, parentOut, '--project-name', 'parent']);
+    assertUnitBoards(parentOut, 'parent', ['alpha', 'beta'], { alpha: 'R1', beta: 'R2' });
+
+    // ---- PCB net backfill regressions ----
+    // 1) KiCad 6/7 (fp_text reference "R1") + unlabeled wire Net-(...) with {slash}
+    const k6Dir = path.join(tmp, 'kicad6-netbackfill');
+    fs.mkdirSync(k6Dir, { recursive: true });
+    fs.writeFileSync(path.join(k6Dir, 'k6.kicad_sch'), `(kicad_sch (version 20211123) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (wire (pts (xy 17.46 20) (xy 10 20)))
+  (wire (pts (xy 22.54 20) (xy 30 20)))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1)
+    (property "Reference" "R1") (property "Value" "10k")))`);
+    fs.writeFileSync(path.join(k6Dir, 'k6.kicad_pcb'), `(kicad_pcb (version 20211014) (generator pcbnew)
+  (net 0 "") (net 1 "Net-(R1-Pad1)") (net 2 "Net-(J1-I2C{slash}SDA)")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0)
+    (fp_text reference "R1" (at 0 -1.5 0) (layer "F.SilkS"))
+    (fp_text value "10k" (at 0 1.5 0) (layer "F.Fab"))
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "Net-(R1-Pad1)"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "Net-(J1-I2C{slash}SDA)"))))`);
+    const k6Out = path.join(tmp, 'kicad6-netbackfill-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', k6Dir, k6Out, '--project-name', 'k6']);
+    const k6SchNets = new Set(lastDocRecs(readRecords(path.join(k6Out, 'sch', 'k6', 'k6.esch2')))
+      .filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value));
+    assert(k6SchNets.has('Net-(R1-Pad1)') && k6SchNets.has('Net-(J1-I2C/SDA)'),
+      'KiCad 6/7 fp_text reference backfills unlabeled Net-(...) wires with {slash} decoded',
+      [...k6SchNets].join(','));
+
+    // 2) Mid-span wire crossing a pin without junction: warn only, do NOT merge nets
+    const midDir = path.join(tmp, 'midspan-nomerge');
+    fs.mkdirSync(midDir, { recursive: true });
+    fs.writeFileSync(path.join(midDir, 'mid.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (wire (pts (xy 10 20) (xy 30 20)))
+  (wire (pts (xy 20 20) (xy 20 30)))
+  (symbol (lib_id "t:R") (at 7.46 20 0) (unit 1) (property "Reference" "R1") (property "Value" "1k"))
+  (symbol (lib_id "t:R") (at 32.54 20 0) (unit 1) (property "Reference" "R2") (property "Value" "1k"))
+  (symbol (lib_id "t:R") (at 22.54 20 0) (unit 1) (property "Reference" "R3") (property "Value" "1k")))`);
+    fs.writeFileSync(path.join(midDir, 'mid.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "VCC") (net 2 "SIG_X")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R1")
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "VCC")))
+  (footprint "R_0603" (layer "F.Cu") (at 10 5 0) (property "Reference" "R2")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "VCC")))
+  (footprint "R_0603" (layer "F.Cu") (at 15 5 0) (property "Reference" "R3")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "SIG_X"))))`);
+    const midOut = path.join(tmp, 'midspan-nomerge-out');
+    const midRun = run([SCRIPTS + '/convert-kicad.js', 'convert', midDir, midOut, '--project-name', 'mid']);
+    const midSchNets = new Set(lastDocRecs(readRecords(path.join(midOut, 'sch', 'mid', 'mid.esch2')))
+      .filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value));
+    assert(midSchNets.has('VCC') && midSchNets.has('SIG_X'),
+      'mid-span wire crossing a pin does not merge separate nets into one', [...midSchNets].join(','));
+    assert(/mid-span/i.test((midRun.stdout || '') + (midRun.stderr || '')),
+      'mid-span pin contact emits a warning', (midRun.stderr || '').slice(0, 200));
+
+    // 3) Root-page local label rename syncs same-named local labels, while Global Net Name stays intact
+    const renDir = path.join(tmp, 'rename-sync');
+    fs.mkdirSync(renDir, { recursive: true });
+    fs.writeFileSync(path.join(renDir, 'ren.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols
+    (symbol "t:R" (property "Reference" "R")
+      (symbol "R_0_1"
+        (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+        (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2"))))
+    (symbol "power:GND" (power) (property "Reference" "#PWR") (property "Value" "GND")
+      (symbol "GND_1_1" (pin power_in line (at 0 0 90) (length 0) (name "GND") (number "1")))))
+  (wire (pts (xy 17.46 20) (xy 10 20)))
+  (label "SDA" (at 10 20 0))
+  (wire (pts (xy 40 20) (xy 50 20)))
+  (label "SDA" (at 40 20 0))
+  (wire (pts (xy 22.54 20) (xy 30 20)))
+  (global_label "GLOB_X" (at 30 20 0))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "10k")))`);
+    fs.writeFileSync(path.join(renDir, 'ren.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "/SDA") (net 2 "OTHER_NET")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R1")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "/SDA"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "OTHER_NET"))))`);
+    const renOut = path.join(tmp, 'rename-sync-out');
+    const renRun = run([SCRIPTS + '/convert-kicad.js', 'convert', renDir, renOut, '--project-name', 'ren']);
+    const renRecs = lastDocRecs(readRecords(path.join(renOut, 'sch', 'ren', 'ren.esch2')));
+    const renNets = renRecs.filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value);
+    assert(renNets.filter(v => v === '/SDA').length === 2 && !renNets.includes('SDA'),
+      'root-page local label rename syncs all same-named local-label wires on the page', renNets.join(','));
+    assert(renNets.includes('GLOB_X') && !renNets.includes('OTHER_NET'),
+      'wire bound to Global Net Name is not renamed to a conflicting board net', renNets.join(','));
+    assert(/Global Net Name/i.test((renRun.stdout || '') + (renRun.stderr || '')),
+      'Global Net Name conflict with board net emits a warning', (renRun.stderr || '').slice(0, 200));
+
+    // 4) Isolated unwired pin does NOT synthesize a stub wire (warns only); coincident pins DO get net name
+    const isoDir = path.join(tmp, 'isolated-pin');
+    fs.mkdirSync(isoDir, { recursive: true });
+    fs.writeFileSync(path.join(isoDir, 'iso.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "10k"))
+  (symbol (lib_id "t:R") (at 25.08 20 0) (unit 1) (property "Reference" "R2") (property "Value" "10k")))`);
+    fs.writeFileSync(path.join(isoDir, 'iso.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "LONE_NET") (net 2 "ABUT_NET")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R1")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "LONE_NET"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "ABUT_NET")))
+  (footprint "R_0603" (layer "F.Cu") (at 10 5 0) (property "Reference" "R2")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "ABUT_NET"))))`);
+    const isoOut = path.join(tmp, 'isolated-pin-out');
+    const isoRun = run([SCRIPTS + '/convert-kicad.js', 'convert', isoDir, isoOut, '--project-name', 'iso']);
+    const isoRecs = lastDocRecs(readRecords(path.join(isoOut, 'sch', 'iso', 'iso.esch2')));
+    const isoWires = isoRecs.filter(r => r.type === 'WIRE');
+    const isoNets = isoRecs.filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value);
+    assert(isoWires.length === 1 && isoNets.includes('ABUT_NET') && !isoNets.includes('LONE_NET'),
+      'coincident pins get board net on existing stub; isolated unwired pin gets no synthetic stub',
+      `wires=${isoWires.length} nets=${isoNets.join(',')}`);
+    assert(/unwired pin/i.test((isoRun.stdout || '') + (isoRun.stderr || '')),
+      'isolated unwired pin with board net emits a warning', (isoRun.stderr || '').slice(0, 200));
+
+    // 5) Reused child sheet (CBB multi-instance) skips PCB net backfill + warns
+    const cbbDir = path.join(tmp, 'cbb-reuse');
+    fs.mkdirSync(cbbDir, { recursive: true });
+    fs.writeFileSync(path.join(cbbDir, 'top.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (uuid "root-u1")
+  (sheet (at 20 20) (size 20 15) (uuid "s1")
+    (property "Sheetname" "Ch1") (property "Sheetfile" "ch.kicad_sch")
+    (pin "IN" input (at 20 25 180)))
+  (sheet (at 60 20) (size 20 15) (uuid "s2")
+    (property "Sheetname" "Ch2") (property "Sheetfile" "ch.kicad_sch")
+    (pin "IN" input (at 60 25 180))))`);
+    fs.writeFileSync(path.join(cbbDir, 'ch.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (wire (pts (xy 17.46 20) (xy 10 20)))
+  (hierarchical_label "IN" (shape input) (at 10 20 180))
+  (wire (pts (xy 22.54 20) (xy 30 20)))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1) (property "Reference" "R1") (property "Value" "10k")
+    (instances (project "cbb"
+      (path "/root-u1/s1" (reference "R1") (unit 1))
+      (path "/root-u1/s2" (reference "R2") (unit 1))))))`);
+    fs.writeFileSync(path.join(cbbDir, 'top.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "/Ch1/IN") (net 2 "Net-(R1-Pad2)")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R1")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "/Ch1/IN"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "Net-(R1-Pad2)"))))`);
+    const cbbOut = path.join(tmp, 'cbb-reuse-out');
+    const cbbRun = run([SCRIPTS + '/convert-kicad.js', 'convert', cbbDir, cbbOut, '--project-name', 'cbb']);
+    const cbbChNets = lastDocRecs(readRecords(path.join(cbbOut, 'sch', 'ch', 'ch.esch2')))
+      .filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value);
+    assert(cbbChNets.includes('IN') && !cbbChNets.includes('/Ch1/IN') && !cbbChNets.includes('Net-(R1-Pad2)'),
+      'reused child sheet (CBB multi-instance) skips PCB net backfill', cbbChNets.join(','));
+    assert(/reused child sheet/i.test((cbbRun.stdout || '') + (cbbRun.stderr || '')),
+      'reused child sheet emits a skip warning', (cbbRun.stderr || '').slice(0, 200));
+
+    // 6) Single-instance child sheet preserves hierarchical_label while backfilling unlabeled internal wires
+    const singleChildDir = path.join(tmp, 'single-child');
+    fs.mkdirSync(singleChildDir, { recursive: true });
+    fs.writeFileSync(path.join(singleChildDir, 'main.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (uuid "root-s1")
+  (sheet (at 20 20) (size 20 15) (uuid "sub1")
+    (property "Sheetname" "Sub") (property "Sheetfile" "sub.kicad_sch")
+    (pin "SIG_IN" input (at 20 25 180))))`);
+    fs.writeFileSync(path.join(singleChildDir, 'sub.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (lib_symbols (symbol "t:R" (property "Reference" "R")
+    (symbol "R_0_1"
+      (pin passive line (at -2.54 0 0) (length 1.27) (name "1") (number "1"))
+      (pin passive line (at 2.54 0 180) (length 1.27) (name "2") (number "2")))))
+  (wire (pts (xy 17.46 20) (xy 10 20)))
+  (hierarchical_label "SIG_IN" (shape input) (at 10 20 180))
+  (wire (pts (xy 22.54 20) (xy 30 20)))
+  (symbol (lib_id "t:R") (at 20 20 0) (unit 1) (property "Reference" "R10") (property "Value" "10k")))`);
+    fs.writeFileSync(path.join(singleChildDir, 'main.kicad_pcb'), `(kicad_pcb (version 20221018) (generator pcbnew)
+  (net 0 "") (net 1 "/Sub/SIG_IN") (net 2 "Net-(R10-Pad2)")
+  (gr_rect (start 0 0) (end 20 10) (stroke (width 0.1) (type solid)) (fill none) (layer "Edge.Cuts"))
+  (footprint "R_0603" (layer "F.Cu") (at 5 5 0) (property "Reference" "R10")
+    (pad "1" smd rect (at -0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 1 "/Sub/SIG_IN"))
+    (pad "2" smd rect (at 0.75 0 0) (size 0.8 0.8) (layers "F.Cu") (net 2 "Net-(R10-Pad2)"))))`);
+    const singleChildOut = path.join(tmp, 'single-child-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', singleChildDir, singleChildOut, '--project-name', 'singlechild']);
+    const scNets = lastDocRecs(readRecords(path.join(singleChildOut, 'sch', 'sub', 'sub.esch2')))
+      .filter(r => r.type === 'ATTR' && r.body.key === 'NET').map(r => r.body.value);
+    assert(scNets.includes('SIG_IN') && !scNets.includes('/Sub/SIG_IN') && scNets.includes('Net-(R10-Pad2)'),
+      'single-instance child sheet keeps hierarchical_label and backfills unnamed wires', scNets.join(','));
+
+    // 7) Multi-project flat directory with hierarchical child sheets (and case-insensitive extensions)
+    const multiHierDir = path.join(tmp, 'multi-hier');
+    fs.mkdirSync(multiHierDir, { recursive: true });
+    fs.writeFileSync(path.join(multiHierDir, 'alpha.kicad_sch'), `(kicad_sch (version 20230121) (generator eeschema) (paper "A4")
+  (uuid "a-root")
+  (sheet (at 20 20) (size 20 15) (uuid "a-sub")
+    (property "Sheetname" "AlphaSub") (property "Sheetfile" "alpha_sub.kicad_sch")
+    (pin "P1" input (at 20 25 180))))`);
+    fs.writeFileSync(path.join(multiHierDir, 'alpha_sub.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(multiHierDir, 'ALPHA.KICAD_PCB'), unitPcb('R1'));
+    fs.writeFileSync(path.join(multiHierDir, 'beta.kicad_sch'), unitSch('R2'));
+    fs.writeFileSync(path.join(multiHierDir, 'beta.kicad_pcb'), unitPcb('R2'));
+    const multiHierOut = path.join(tmp, 'multi-hier-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', multiHierDir, multiHierOut, '--project-name', 'mhier']);
+    const mhIdx = JSON.parse(fs.readFileSync(path.join(multiHierOut, 'mhier.eprj3'), 'utf8'));
+    const mhBoards = Object.values(mhIdx.profile.boards);
+    const mhSchs = Object.values(mhIdx.profile.schematics);
+    const mhPcbs = Object.values(mhIdx.profile.pcbs);
+    const mhAlpha = mhBoards.find(b => b.title === 'alpha');
+    const mhBeta = mhBoards.find(b => b.title === 'beta');
+    assert(mhBoards.length === 2 && !!mhAlpha && !!mhBeta,
+      'multi-project flat dir with hierarchical child sheet creates 2 boards (not 3)',
+      mhBoards.map(b => b.title).join(','));
+    assert(mhSchs.filter(s => s.board === mhAlpha.uuid).length === 2
+      && mhPcbs.filter(p => p.board === mhAlpha.uuid).length === 1
+      && mhSchs.filter(s => s.board === mhBeta.uuid).length === 1
+      && mhPcbs.filter(p => p.board === mhBeta.uuid).length === 1,
+      'hierarchical child sheet stays on its root board (alpha=2 sch+1 pcb, beta=1 sch+1 pcb)');
+
+    // 8) Prefix pairing ambiguity fallback + word-boundary check + leftover PCB standalone board
+    const ambigDir = path.join(tmp, 'multi-ambig');
+    fs.mkdirSync(ambigDir, { recursive: true });
+    fs.writeFileSync(path.join(ambigDir, 'board_a.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(ambigDir, 'board_b.kicad_sch'), unitSch('R2'));
+    fs.writeFileSync(path.join(ambigDir, 'board.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(ambigDir, 'board_b.kicad_pcb'), unitPcb('R2'));
+    const ambigOut = path.join(tmp, 'multi-ambig-out');
+    const ambigRun = run([SCRIPTS + '/convert-kicad.js', 'convert', ambigDir, ambigOut, '--project-name', 'ambig']);
+    const ambigIdx = JSON.parse(fs.readFileSync(path.join(ambigOut, 'ambig.eprj3'), 'utf8'));
+    assert(Object.values(ambigIdx.profile.boards).length === 1
+      && Object.values(ambigIdx.profile.boards)[0].title === 'Board1',
+      'ambiguous prefix tie falls back to a single Board1',
+      Object.values(ambigIdx.profile.boards).map(b => b.title).join(','));
+    assert(/could not be paired/i.test((ambigRun.stdout || '') + (ambigRun.stderr || '')),
+      'ambiguous prefix pairing emits a fallback warning', (ambigRun.stderr || '').slice(0, 200));
+
+    // Word-boundary check: "bus" must NOT pair with "business"
+    const wordDir = path.join(tmp, 'multi-wordbound');
+    fs.mkdirSync(wordDir, { recursive: true });
+    fs.writeFileSync(path.join(wordDir, 'bus.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(wordDir, 'led.kicad_sch'), unitSch('R2'));
+    fs.writeFileSync(path.join(wordDir, 'business.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(wordDir, 'led.kicad_pcb'), unitPcb('R2'));
+    const wordOut = path.join(tmp, 'multi-wordbound-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', wordDir, wordOut, '--project-name', 'wordb']);
+    const wordIdx = JSON.parse(fs.readFileSync(path.join(wordOut, 'wordb.eprj3'), 'utf8'));
+    assert(Object.values(wordIdx.profile.boards).length === 1,
+      'non-word-boundary prefix ("bus" vs "business") does not false-pair (falls back to single board)');
+
+    // Leftover PCB becomes its own standalone board (not mixed into another project's board)
+    const leftDir = path.join(tmp, 'multi-leftover');
+    fs.mkdirSync(leftDir, { recursive: true });
+    fs.writeFileSync(path.join(leftDir, 'alpha.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(leftDir, 'alpha.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(leftDir, 'beta.kicad_sch'), unitSch('R2'));
+    fs.writeFileSync(path.join(leftDir, 'beta.kicad_pcb'), unitPcb('R2'));
+    fs.writeFileSync(path.join(leftDir, 'orphan.kicad_pcb'), unitPcb('R9'));
+    const leftOut = path.join(tmp, 'multi-leftover-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', leftDir, leftOut, '--project-name', 'left']);
+    const leftIdx = JSON.parse(fs.readFileSync(path.join(leftOut, 'left.eprj3'), 'utf8'));
+    const leftBoards = Object.values(leftIdx.profile.boards);
+    const leftPcbs = Object.values(leftIdx.profile.pcbs);
+    const leftOrphan = leftBoards.find(b => b.title === 'orphan');
+    assert(leftBoards.length === 3 && !!leftOrphan
+      && leftPcbs.filter(p => p.board === leftOrphan.uuid).length === 1,
+      'unpaired leftover PCB becomes its own board named after the PCB stem',
+      leftBoards.map(b => b.title).join(','));
+
+    // PCB-only subfolder in a parent directory is discovered as its own project board
+    const pcbSubParent = path.join(tmp, 'multi-pcbsub');
+    fs.mkdirSync(path.join(pcbSubParent, 'subA'), { recursive: true });
+    fs.mkdirSync(path.join(pcbSubParent, 'subB'), { recursive: true });
+    fs.writeFileSync(path.join(pcbSubParent, 'subA', 'alpha.kicad_sch'), unitSch('R1'));
+    fs.writeFileSync(path.join(pcbSubParent, 'subA', 'alpha.kicad_pcb'), unitPcb('R1'));
+    fs.writeFileSync(path.join(pcbSubParent, 'subB', 'only_pcb.kicad_pcb'), unitPcb('R2'));
+    const pcbSubOut = path.join(tmp, 'multi-pcbsub-out');
+    run([SCRIPTS + '/convert-kicad.js', 'convert', pcbSubParent, pcbSubOut, '--project-name', 'pcbsub']);
+    const pcbSubIdx = JSON.parse(fs.readFileSync(path.join(pcbSubOut, 'pcbsub.eprj3'), 'utf8'));
+    const pcbSubBoards = Object.values(pcbSubIdx.profile.boards);
+    assert(pcbSubBoards.length === 2
+      && pcbSubBoards.some(b => b.title === 'alpha')
+      && pcbSubBoards.some(b => b.title === 'only_pcb'),
+      'PCB-only subfolder in a parent directory becomes its own project board',
+      pcbSubBoards.map(b => b.title).join(','));
 
     // ---- pour fineness option ----
     const fineDst = path.join(tmp, 'conv-fine');
