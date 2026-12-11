@@ -731,6 +731,31 @@ function convertFootprint(node, ctx) {
   const fpLayer = layerArr ? layerArr[0] : 'F.Cu';
   const isBack = /B\./.test(fpLayer);
   const pads = extractPads(node);
+  // Netless pads that sit fully inside a netted pad inherit that pad's net.
+  // KiCad leaves e.g. an ESP32 module's thermal grid un-netted over its GND
+  // thermal pad; the EDA flags such netless pads overlapping copper as
+  // "safe spacing" errors. Inheriting the surrounding pad's net (GND) fixes it.
+  {
+    const halfW = p => (p.size && p.size.length ? Math.abs(+p.size[0]) / 2 : 0);
+    const halfH = p => (p.size && p.size.length > 1 ? Math.abs(+p.size[1]) / 2 : (p.size && p.size.length ? Math.abs(+p.size[0]) / 2 : 0));
+    const px = p => (p.at && p.at.length ? +p.at[0] || 0 : 0);
+    const py = p => (p.at && p.at.length > 1 ? +p.at[1] || 0 : 0);
+    for (const p of pads) {
+      if (normNet(p.netName)) continue;
+      for (const q of pads) {
+        if (q === p) continue;
+        const qn = normNet(q.netName);
+        if (!qn) continue;
+        if (halfW(q) > halfW(p) && halfH(q) > halfH(p) &&
+            Math.abs(px(p) - px(q)) + halfW(p) <= halfW(q) + 0.01 &&
+            Math.abs(py(p) - py(q)) + halfH(p) <= halfH(q) + 0.01) {
+          p.netName = qn;
+          usedNets.add(qn);
+          break;
+        }
+      }
+    }
+  }
   // KiCad board files store the pad angle in board space (library angle +
   // footprint rotation), while the FOOTPRINT doc is local to the footprint and
   // the COMPONENT rotation is applied on top. Subtract the footprint angle so
